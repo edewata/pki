@@ -1,0 +1,14 @@
+name: Akamu Tests
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    name: Waiting for build
+    uses: ./.github/workflows/wait-for-build.yml
+    secrets: inherit
+
+  akamu-ca-test:
+    name: Akamu with CA
+    needs: build
+    uses: ./.github/workflows/akamu-ca-test.yml
