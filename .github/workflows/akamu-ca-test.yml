@@ -8,6 +8,9 @@ name: Akamu with CA
 # - issue cert with akamu-cli via Akamu
 # - check issued cert
 # - check issued cert in CA
+# - issue cert with certbot via Akamu
+# - check issued cert
+# - check issued cert in CA
 # - stop Akamu
 # - remove CA
 
@@ -361,6 +364,129 @@ jobs:
           grep "Serial Number:" output | wc -l > actual
           diff expected actual
 
+      - name: Set up certbot container
+        run: |
+          tests/bin/runner-init.sh \
+              --hostname=certbot.example.com \
+              --network=example \
+              --network-alias=certbot.example.com \
+              certbot
+
+      - name: Install certbot
+        run: docker exec certbot dnf install -y certbot
+
+      - name: Issue cert via certbot
+        run: |
+          # Akamu's TLS server cert is issued by the local bootstrap CA
+          docker exec akamu cp \
+              /var/lib/akamu/local-ca.cert.pem \
+              $SHARED/akamu-local-ca.crt
+
+          # certbot serves the http-01 challenge on port 80
+          # in the certbot container (certbot.example.com)
+          docker exec \
+              -e REQUESTS_CA_BUNDLE=$SHARED/akamu-local-ca.crt \
+              certbot \
+              certbot certonly \
+              --server https://akamu.example.com:8443/acme/dogtag/directory \
+              -d certbot.example.com \
+              --key-type rsa \
+              --rsa-key-size 2048 \
+              --standalone \
+              --register-unsafely-without-email \
+              --agree-tos \
+              --non-interactive
+
+          docker exec certbot cp \
+              /etc/letsencrypt/live/certbot.example.com/cert.pem \
+              $SHARED/certbot.crt
+
+          cat certbot.crt
+
+      - name: Check cert issued via certbot
+        run: |
+          openssl x509 -text -noout \
+              -in certbot.crt \
+              | tee output
+
+          # normalize output
+          # - remove hex string
+          # - remove date and time
+          # - normalize issuer and subject
+          sed -E \
+              -e '/^ *[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2})+:?$/d' \
+              -e '/^ *Serial Number:$/d' \
+              -e '/^ *Validity$/d' \
+              -e '/^ *Not Before:/d' \
+              -e '/^ *Not After :/d' \
+              -e '/^ *Modulus:$/d' \
+              -e '/^ *Signature Value:$/d' \
+              -e '/^$/d' \
+              -e 's/ *$//' \
+              -e 's/^( *Issuer): O=(.*), OU=(.*), CN=(.*)$/\1: O = \2, OU = \3, CN = \4/' \
+              -e 's/^( *Subject): CN=(.*)$/\1: CN = \2/' \
+              output > actual
+
+          # cert should be issued by PKI CA using acmeServerCert profile
+          cat > expected << EOF
+          Certificate:
+              Data:
+                  Version: 3 (0x2)
+                  Signature Algorithm: sha256WithRSAEncryption
+                  Issuer: O = EXAMPLE, OU = pki-tomcat, CN = CA Signing Certificate
+                  Subject: CN = certbot.example.com
+                  Subject Public Key Info:
+                      Public Key Algorithm: rsaEncryption
+                          Public-Key: (2048 bit)
+                          Exponent: 65537 (0x10001)
+                  X509v3 extensions:
+                      X509v3 Key Usage: critical
+                          Digital Signature, Key Encipherment
+                      X509v3 Extended Key Usage:
+                          TLS Web Server Authentication, TLS Web Client Authentication
+                      X509v3 Basic Constraints: critical
+                          CA:FALSE
+                      X509v3 Authority Key Identifier:
+                      Authority Information Access:
+                          OCSP - URI:http://pki.example.com:8080/ca/ocsp
+                      X509v3 Subject Alternative Name:
+                          DNS:certbot.example.com
+                      X509v3 Certificate Policies:
+                          Policy: 2.23.140.1.2.1
+                      X509v3 Subject Key Identifier:
+              Signature Algorithm: sha256WithRSAEncryption
+          EOF
+
+          diff expected actual
+
+      - name: Verify cert issued via certbot
+        run: |
+          openssl verify -CAfile ca_signing.crt certbot.crt
+
+      - name: Check cert issued via certbot in CA
+        run: |
+          SERIAL=$(openssl x509 -in certbot.crt -noout -serial | cut -d= -f2)
+          echo "Serial: 0x$SERIAL"
+
+          docker exec pki pki ca-cert-show 0x$SERIAL | tee output
+
+          echo "CN=certbot.example.com" > expected
+          sed -n 's/^ *Subject DN: *\(.*\)$/\1/p' output > actual
+          diff expected actual
+
+          echo "VALID" > expected
+          sed -n 's/^ *Status: *\(.*\)$/\1/p' output > actual
+          diff expected actual
+
+      - name: Check certs in CA after certbot enrollment
+        run: |
+          docker exec pki pki ca-cert-find | tee output
+
+          # there should be 9 certs (6 initial + RA agent + Akamu + certbot)
+          echo "9" > expected
+          grep "Serial Number:" output | wc -l > actual
+          diff expected actual
+
       - name: Stop Akamu
         run: |
           docker exec akamu systemctl stop akamu
@@ -397,3 +523,8 @@ jobs:
         if: always()
         run: |
           docker exec akamu journalctl -x --no-pager -u akamu.service
+
+      - name: Check certbot log
+        if: always()
+        run: |
+          docker exec certbot cat /var/log/letsencrypt/letsencrypt.log || true
