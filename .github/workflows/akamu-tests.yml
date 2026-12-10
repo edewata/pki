@@ -12,3 +12,8 @@ jobs:
     name: Akamu with CA
     needs: build
     uses: ./.github/workflows/akamu-ca-test.yml
+
+  akamu-basic-test:
+    name: Akamu basic
+    needs: build
+    uses: ./.github/workflows/akamu-basic-test.yml

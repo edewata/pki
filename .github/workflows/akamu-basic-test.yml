@@ -1,0 +1,215 @@
+name: Akamu basic
+# This test will perform the following operations:
+# - build Akamu from source
+# - configure Akamu with its own local CA
+# - start Akamu
+# - issue cert with certbot via Akamu
+# - check issued cert
+# - stop Akamu
+
+on: workflow_call
+
+env:
+  AKAMU_REPO: ${{ vars.AKAMU_REPO || 'https://codeberg.org/abbra/akamu.git' }}
+  AKAMU_BRANCH: ${{ vars.AKAMU_BRANCH || 'main' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    env:
+      SHARED: /tmp/workdir/pki
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7
+
+      - name: Retrieve PKI images
+        uses: actions/cache@v5
+        with:
+          key: pki-images-${{ github.sha }}
+          path: pki-images.tar
+
+      - name: Load PKI images
+        run: docker load --input pki-images.tar
+
+      - name: Create network
+        run: docker network create example
+
+      - name: Set up Akamu container
+        run: |
+          tests/bin/runner-init.sh \
+              --hostname=akamu.example.com \
+              --network=example \
+              --network-alias=akamu.example.com \
+              akamu
+
+      - name: Install Akamu build dependencies
+        run: |
+          docker exec akamu dnf install -y \
+              git cargo rust gcc make pkgconf-pkg-config clang \
+              openssl-devel sqlite-devel \
+              openldap-devel cyrus-sasl-devel krb5-devel
+
+      - name: Build Akamu
+        run: |
+          docker exec akamu git clone \
+              --depth 1 \
+              --branch ${{ env.AKAMU_BRANCH }} \
+              ${{ env.AKAMU_REPO }} \
+              /root/akamu
+
+          docker exec akamu git -C /root/akamu log -1
+
+          docker exec -w /root/akamu akamu cargo build -p akamu
+
+          docker exec akamu install -m 755 \
+              /root/akamu/target/debug/akamu \
+              /usr/local/bin
+
+      - name: Configure Akamu
+        run: |
+          docker exec akamu mkdir -p /etc/akamu /var/lib/akamu
+
+          # The local CA is used to issue both Akamu's own TLS server
+          # cert and the ACME certs.
+          docker exec -i akamu tee /etc/akamu/akamu.toml << EOF
+          listen_addr = "0.0.0.0:8443"
+          base_url    = "https://akamu.example.com:8443"
+
+          [database]
+          url = "sqlite:///var/lib/akamu/acme.db"
+
+          [tls]
+          enabled     = true
+          cert_file   = "/var/lib/akamu/server.pem"
+          key_file    = "/var/lib/akamu/server.key"
+          server_name = "akamu.example.com"
+
+          [[ca]]
+          id                = "local"
+          is_default        = true
+          key_file          = "/var/lib/akamu/local-ca.key.pem"
+          cert_file         = "/var/lib/akamu/local-ca.cert.pem"
+          key_type          = "ec:P-256"
+          hash_alg          = "sha256"
+          common_name       = "Akamu Local CA"
+          organization      = "EXAMPLE"
+          validity_days     = 90
+          ca_validity_years = 1
+
+          [mtc]
+          log_path = "/var/lib/akamu/mtc.log"
+          enabled  = false
+
+          [server]
+          http_validation_port              = 80
+          http_validation_allow_private_ips = true
+          validate_dnssec                   = false
+          EOF
+
+      - name: Start Akamu
+        run: |
+          docker exec akamu systemd-run \
+              --unit=akamu \
+              --working-directory=/var/lib/akamu \
+              /usr/local/bin/akamu serve -c /etc/akamu/akamu.toml
+
+          # wait for Akamu to start
+          for i in $(seq 1 60); do
+              if docker exec akamu curl \
+                  --cacert /var/lib/akamu/local-ca.cert.pem \
+                  --silent \
+                  --fail \
+                  --output /dev/null \
+                  https://akamu.example.com:8443/acme/local/directory; then
+                  break
+              fi
+              sleep 1
+          done
+
+          docker exec akamu curl \
+              --cacert /var/lib/akamu/local-ca.cert.pem \
+              --silent \
+              --fail-with-body \
+              --show-error \
+              https://akamu.example.com:8443/acme/local/directory \
+              | jq
+
+      - name: Export Akamu local CA cert
+        run: |
+          docker exec akamu cp \
+              /var/lib/akamu/local-ca.cert.pem \
+              $SHARED/akamu-local-ca.crt
+
+          openssl x509 -text -noout -in akamu-local-ca.crt
+
+      - name: Set up certbot container
+        run: |
+          tests/bin/runner-init.sh \
+              --hostname=certbot.example.com \
+              --network=example \
+              --network-alias=certbot.example.com \
+              certbot
+
+      - name: Install certbot
+        run: docker exec certbot dnf install -y certbot
+
+      - name: Issue cert via certbot
+        run: |
+          # certbot serves the http-01 challenge on port 80
+          # in the certbot container (certbot.example.com)
+          docker exec \
+              -e REQUESTS_CA_BUNDLE=$SHARED/akamu-local-ca.crt \
+              certbot \
+              certbot certonly \
+              --server https://akamu.example.com:8443/acme/local/directory \
+              -d certbot.example.com \
+              --key-type rsa \
+              --rsa-key-size 2048 \
+              --standalone \
+              --register-unsafely-without-email \
+              --agree-tos \
+              --non-interactive
+
+          docker exec certbot cp \
+              /etc/letsencrypt/live/certbot.example.com/cert.pem \
+              $SHARED/certbot.crt
+
+          openssl x509 -text -noout -in certbot.crt
+
+      - name: Check issued cert
+        run: |
+          # cert should be issued by Akamu local CA
+          openssl x509 -noout -subject -in akamu-local-ca.crt \
+              | sed 's/^subject=/issuer=/' > expected
+          openssl x509 -noout -issuer -in certbot.crt > actual
+          diff expected actual
+
+          # subject should be CN=certbot.example.com
+          echo "subject=CN=certbot.example.com" > expected
+          openssl x509 -noout -subject -nameopt RFC2253 -in certbot.crt > actual
+          diff expected actual
+
+          # SAN should be DNS:certbot.example.com
+          echo "DNS:certbot.example.com" > expected
+          openssl x509 -noout -ext subjectAltName -in certbot.crt \
+              | sed -n 's/^ *\(DNS:.*\)$/\1/p' > actual
+          diff expected actual
+
+      - name: Verify issued cert
+        run: |
+          openssl verify -CAfile akamu-local-ca.crt certbot.crt
+
+      - name: Stop Akamu
+        run: |
+          docker exec akamu systemctl stop akamu
+
+      - name: Check Akamu systemd journal
+        if: always()
+        run: |
+          docker exec akamu journalctl -x --no-pager -u akamu.service
+
+      - name: Check certbot log
+        if: always()
+        run: |
+          docker exec certbot cat /var/log/letsencrypt/letsencrypt.log || true
