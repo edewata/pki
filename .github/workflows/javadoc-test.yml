@@ -29,19 +29,27 @@ jobs:
 
       - name: Check Javadoc RPM
         run: |
-          docker create --name=pki-dist pki-dist
-          docker exec pki-dist ls -l /root/RPMS
-          docker cp pki-dist:/root/RPMS/dogtag-pki-javadoc-* /tmp/RPMS
-          docker rm -f pki-dist
-
-          ls -l /tmp/RPMS
-          rpm2cpio dogtag-pki-javadoc-* | cpio -idmv
-
-      - name: Check Javadoc RPM
-        run: |
           docker exec pki rpm -qa | grep -E "^dogtag-|^python3-dogtag-"
 
           docker exec pki rpm -ql dogtag-pki-javadoc
+          docker exec pki rpm -e dogtag-pki-javadoc
+
+      - name: Check Javadoc RPM
+        run: |
+          docker run --name=pki-dist pki-dist ls -l /root/RPMS \
+              | tee output
+
+          FILENAME=$(awk '{print $9;}' output | grep ^dogtag-pki-javadoc)
+          echo "FILENAME: $FILENAME"
+
+          docker cp pki-dist:/root/RPMS/$FILENAME .
+          docker rm -f pki-dist
+
+          ls -l
+          rpm2cpio $FILENAME | cpio -idmv -D dogtag-pki-javadoc
+
+          ls -l dogtag-pki-javadoc
+          docker exec pki rpm -i $SHARED/$FILENAME
 
       - name: Check Javadoc folder
         run: |
