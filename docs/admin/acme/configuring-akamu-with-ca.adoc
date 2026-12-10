@@ -1,0 +1,218 @@
+:_mod-docs-content-type: PROCEDURE
+
+[id="configuring-akamu-with-ca"]
+= Configuring Akamu with CA
+
+link:https://codeberg.org/abbra/akamu[Akamu] is a third-party ACME (RFC 8555) server. Akamu can act as a Registration Authority (RA) for a PKI CA: Akamu handles the ACME protocol and validates the challenges, then submits the certificate request to the CA through the REST API. The CA issues the certificate using an RA agent certificate to authenticate Akamu.
+
+The procedure in this section assumes the following hosts:
+
+* `pki.example.com`: the CA, installed as described in xref:../../installation/ca/installing-ca.adoc[Installing CA]
+* `akamu.example.com`: the Akamu server
+
+NOTE: This section uses the PKI ACME responder's `acmeServerCert` profile, which is available in the CA by default. The profile only accepts requests that are authenticated by a member of the `Certificate Manager Agents` group, so the CA issues certificates immediately without manual approval. Akamu does not support profiles that require agent approval.
+
+== Creating the RA agent certificate
+
+Akamu requires the RA agent private key in an unencrypted PEM file. On the Akamu host, generate the key and a CSR with the following command:
+[literal]
+....
+$ openssl req \
+    -new \
+    -newkey rsa:2048 \
+    -nodes \
+    -keyout akamu-ra.key \
+    -out akamu-ra.csr \
+    -subj "/UID=akamu-ra"
+....
+
+Copy `akamu-ra.csr` to the CA host, then issue the certificate as the CA admin with the following command:
+[literal]
+....
+$ pki -n caadmin ca-cert-issue \
+    --profile caUserCert \
+    --csr-file akamu-ra.csr \
+    --subject UID=akamu-ra \
+    --output-file akamu-ra.crt
+....
+
+== Creating the RA agent user
+
+On the CA host, create an agent user for Akamu, add the user to the `Certificate Manager Agents` group, and assign the RA agent certificate to the user:
+[literal]
+....
+$ pki -n caadmin ca-user-add \
+    --full-name "Akamu RA Agent" \
+    --type agentType \
+    akamu-ra
+$ pki -n caadmin ca-user-membership-add \
+    akamu-ra \
+    "Certificate Manager Agents"
+$ pki -n caadmin ca-user-cert-add \
+    akamu-ra \
+    --input akamu-ra.crt
+....
+
+Export the CA signing certificate with the following command:
+[literal]
+....
+$ pki-server cert-export ca_signing --cert-file ca_signing.crt
+....
+
+Copy `akamu-ra.crt` and `ca_signing.crt` to the Akamu host.
+
+== Installing Akamu
+
+If Akamu packages are available for your platform, install them. Otherwise, build Akamu from source on the Akamu host. On Fedora, install the build dependencies with the following command:
+[literal]
+....
+$ dnf install -y \
+    git cargo rust gcc make pkgconf-pkg-config clang \
+    openssl-devel sqlite-devel \
+    openldap-devel cyrus-sasl-devel krb5-devel
+....
+
+Then build and install the Akamu server and the `akamu-cli` client with the following commands:
+[literal]
+....
+$ git clone https://codeberg.org/abbra/akamu.git
+$ cd akamu
+$ cargo build --release -p akamu -p akamu-cli
+$ install -m 755 target/release/akamu target/release/akamu-cli /usr/local/bin
+....
+
+== Configuring Akamu
+
+Install the certificates and the RA agent key into the Akamu configuration folder:
+[literal]
+....
+$ mkdir -p /etc/akamu /var/lib/akamu
+$ cp ca_signing.crt /etc/akamu/dogtag-ca.crt
+$ cp akamu-ra.crt /etc/akamu/akamu-ra.crt
+$ cp akamu-ra.key /etc/akamu/akamu-ra.key
+$ chmod 600 /etc/akamu/akamu-ra.key
+....
+
+Create `/etc/akamu/akamu.toml` with the following content:
+
+----
+listen_addr = "0.0.0.0:8443"
+base_url    = "https://akamu.example.com:8443"
+
+[database]
+url = "sqlite:///var/lib/akamu/acme.db"
+
+[tls]
+enabled     = true
+cert_file   = "/var/lib/akamu/server.pem"
+key_file    = "/var/lib/akamu/server.key"
+server_name = "akamu.example.com"
+
+# Local CA used to bootstrap Akamu's own TLS server certificate.
+[[ca]]
+id                = "local"
+is_default        = true
+key_file          = "/var/lib/akamu/local-ca.key.pem"
+cert_file         = "/var/lib/akamu/local-ca.cert.pem"
+key_type          = "ec:P-256"
+hash_alg          = "sha256"
+common_name       = "Akamu Local Bootstrap CA"
+organization      = "EXAMPLE"
+validity_days     = 90
+ca_validity_years = 1
+
+# PKI CA used to issue ACME certificates.
+[[ca]]
+id        = "dogtag"
+cert_file = "/etc/akamu/dogtag-ca.crt"
+key_type  = "rsa:3072"
+hash_alg  = "sha256"
+crl_url   = "http://pki.example.com:8080/ca/ee/ca/getCRL?op=getCRL&crlIssuingPoint=MasterCRL"
+ocsp_url  = "http://pki.example.com:8080/ca/ocsp"
+
+[ca.signer]
+type         = "dogtag"
+url          = "https://pki.example.com:8443"
+ra_cert_file = "/etc/akamu/akamu-ra.crt"
+ra_key_file  = "/etc/akamu/akamu-ra.key"
+ca_cert_file = "/etc/akamu/dogtag-ca.crt"
+profile_id   = "acmeServerCert"
+timeout_secs = 30
+
+[server]
+http_validation_port = 80
+----
+
+The `[ca.signer]` section configures Akamu to submit certificate requests to the CA:
+
+* `url`: the CA URL
+* `ra_cert_file` and `ra_key_file`: the RA agent certificate and key for client certificate authentication
+* `ca_cert_file`: the CA certificate used to verify the CA's SSL server certificate
+* `profile_id`: the CA profile used to issue the certificates
+
+The `key_type` and `hash_alg` parameters of the `dogtag` CA must match the CA signing key. The values above match the default RSA 3072-bit CA signing key.
+
+Akamu does not provide CRL and OCSP services for the PKI CA, so the `crl_url` and `ocsp_url` parameters point to the CA's own CRL and OCSP services.
+
+If the ACME clients are on a private network, add `http_validation_allow_private_ips = true` into the `[server]` section to allow Akamu to validate challenges against private IP addresses.
+
+For the complete list of parameters, see the link:https://codeberg.org/abbra/akamu/src/branch/main/docs/src/user/configuration.md[Akamu configuration reference].
+
+== Starting Akamu
+
+Start Akamu with the following command:
+[literal]
+....
+$ akamu serve -c /etc/akamu/akamu.toml
+....
+
+On the first run, Akamu generates the local CA and its own TLS server certificate. At startup Akamu also connects to the CA and logs a warning if the CA is unreachable.
+
+Verify that the ACME directory for the PKI CA is available:
+[literal]
+....
+$ curl --cacert /var/lib/akamu/local-ca.cert.pem \
+    https://akamu.example.com:8443/acme/dogtag/directory
+....
+
+ACME clients must trust the Akamu local CA certificate (`/var/lib/akamu/local-ca.cert.pem`) to connect to Akamu, and use the following directory URL to request certificates from the PKI CA:
+
+----
+https://akamu.example.com:8443/acme/dogtag/directory
+----
+
+== Issuing a certificate
+
+To verify the configuration, issue a certificate with `akamu-cli` using an `http-01` challenge. The command serves the challenge on port 80, so run it on the host whose name is in the certificate, for example on `akamu.example.com`:
+[literal]
+....
+$ akamu-cli issue \
+    --server https://akamu.example.com:8443 \
+    --ca dogtag \
+    --server-ca /var/lib/akamu/local-ca.cert.pem \
+    --account-key account.key.pem \
+    --cert-key-type rsa:2048 \
+    --challenge http-01 \
+    --http-port 80 \
+    --domain akamu.example.com \
+    --out akamu.crt
+....
+
+Verify that the certificate is issued by the PKI CA:
+[literal]
+....
+$ openssl verify -CAfile ca_signing.crt akamu.crt
+akamu.crt: OK
+....
+
+The certificate is also stored in the CA. To find it, run the following commands:
+[literal]
+....
+$ SERIAL=$(openssl x509 -in akamu.crt -noout -serial | cut -d= -f2)
+$ pki ca-cert-show 0x$SERIAL
+....
+
+== See also
+
+* xref:Configuring-ACME-with-PKI-Issuer.adoc[Configuring ACME with PKI Issuer]
+* link:https://codeberg.org/abbra/akamu/src/branch/main/contrib/demo/dogtag/run-demo.sh[Akamu Dogtag demo]
