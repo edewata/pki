@@ -93,25 +93,37 @@ jobs:
           docker exec pki /usr/share/pki/tests/ca/bin/ca-agent-cert-revoke.sh
           docker exec pki /usr/share/pki/tests/ca/bin/ca-agent-cert-unrevoke.sh
 
-      - name: Gather artifacts
-        if: always()
-        run: |
-          tests/bin/ds-artifacts-save.sh pki
-          tests/bin/pki-artifacts-save.sh pki
-
       - name: Remove CA
         run: docker exec pki pkidestroy -i pki-tomcat -s CA -v
 
       - name: Remove DS
         run: docker exec pki ${PKIDIR}/tests/bin/ds-remove.sh
 
-      - name: Upload artifacts
+      - name: Check DS server systemd journal
         if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ca
-          path: |
-            /tmp/artifacts/pki
+        run: |
+          docker exec pki journalctl -x --no-pager -u dirsrv@localhost.service
+
+      - name: Check DS container logs
+        if: always()
+        run: |
+          docker logs pki
+
+      - name: Check PKI server systemd journal
+        if: always()
+        run: |
+          docker exec pki journalctl -x --no-pager -u pki-tomcatd@pki-tomcat.service
+
+      - name: Check PKI server access log
+        if: always()
+        run: |
+          docker exec pki find /var/log/pki/pki-tomcat -name "localhost_access_log.*" -exec cat {} \;
+
+      - name: Check CA debug log
+        if: always()
+        run: |
+          docker exec pki ls -l /var/lib/pki/pki-tomcat/logs
+          docker exec pki find /var/lib/pki/pki-tomcat/logs/ca -name "debug.*" -exec cat {} \;
 
   # docs/installation/ca/Installing_CA_with_ECC.md
   ca-ecc-test:
