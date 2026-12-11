@@ -122,6 +122,20 @@ class PKICLI(pki.cli.CLI):
                 java_fips_cmd
             ])
 
+        # JDK 17+ requires opening java.lang for unnamed modules
+        cmd.extend([
+            '--add-opens',
+            'java.base/java.lang=ALL-UNNAMED'
+        ])
+        #cmd.extend([
+        #    '--add-opens',
+        #    'java.base/java.io=null'
+        #])
+
+        cmd.extend([
+            '-XX:-UseContainerSupport'
+        ])
+
         cmd.extend([
             '-Djava.util.logging.config.file=' + logging_config,
             'com.netscape.cmstools.cli.MainCLI'
