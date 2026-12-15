@@ -69,6 +69,9 @@ logger = logging.getLogger(__name__)
 
 parser = etree.XMLParser(remove_blank_text=True)
 
+os_release = {}
+pki.util.load_properties('/etc/os-release', os_release)
+
 
 class Tomcat(object):
 
@@ -469,6 +472,7 @@ grant codeBase "file:%s" {
 
         java_path = os.getenv('PKI_JAVA_PATH')
         java_home = self.config.get('JAVA_HOME')
+        java_tool_options = self.config.get('JAVA_TOOL_OPTIONS')
         java_opts = self.config.get('JAVA_OPTS')
         security_manager = self.config.get('SECURITY_MANAGER')
 
@@ -499,6 +503,9 @@ grant codeBase "file:%s" {
             else:
                 cmd.extend(['/usr/bin/env', 'java'])
 
+        if java_tool_options:
+            cmd.extend(java_tool_options.split())
+
         if agentpath:
             cmd.extend(['-agentpath:%s' % agentpath])
 
@@ -506,6 +513,15 @@ grant codeBase "file:%s" {
             cmd.extend([
                 '-agentpath:/usr/lib/abrt-java-connector/libabrt-java-connector.so=abrt=on,'
             ])
+
+        # Add JVM options for Java 9+.
+        # cmd.extend([
+        #    '--add-opens', 'java.base/java.lang=ALL-UNNAMED',
+        #    '--add-opens', 'java.base/java.io=ALL-UNNAMED',
+        #    '--add-opens', 'java.base/java.util=ALL-UNNAMED',
+        #    '--add-opens', 'java.base/java.util.concurrent=ALL-UNNAMED',
+        #    '--add-opens', 'java.rmi/sun.rmi.transport=ALL-UNNAMED',
+        # ])
 
         cmd.extend([
             '-classpath', os.pathsep.join(classpath),
@@ -525,6 +541,19 @@ grant codeBase "file:%s" {
 
         if java_opts:
             cmd.extend(java_opts.split())
+
+        # Skip cgroup detection on Fedora 34 due to NPE in ACME container test:
+        #
+        #   java.lang.NullPointerException: Cannot invoke
+        #   "jdk.internal.platform.CgroupInfo.getMountPoint()"
+        #   because "anyController" is null
+        os_id = os_release.get('ID', '').strip('"\'')
+        os_version = os_release.get('VERSION_ID', '').strip('"\'')
+
+        if os_id == 'fedora' and os_version == '34':
+            cmd.extend([
+                '-XX:-UseContainerSupport'
+            ])
 
         if with_valgrind:
             cmd.extend(['-Djava.compiler=NONE'])
